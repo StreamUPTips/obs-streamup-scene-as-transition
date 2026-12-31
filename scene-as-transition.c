@@ -1,4 +1,5 @@
 #include "obs-module.h"
+#include <obs-frontend-api.h>
 #include "version.h"
 #include <util/platform.h>
 #include <util/dstr.h>
@@ -14,6 +15,9 @@
 struct scene_as_transition {
 	obs_source_t *source;
 	obs_source_t *transition_scene;
+	/* Configured name, kept so the scene can be looked up again later */
+	char *scene_name;
+	float volume;
 	obs_source_t *filter;
 	bool transitioning;
 	float transition_point;
@@ -64,6 +68,205 @@ static float mix_b_cross_fade(void *data, float t)
 
 static void scene_as_transition_stop(struct scene_as_transition *st);
 
+struct find_canvas_data {
+	obs_source_t *transition;
+	obs_canvas_t *canvas;
+};
+
+static bool find_canvas_of_transition(void *param, obs_canvas_t *canvas)
+{
+	struct find_canvas_data *data = param;
+	obs_source_t *channel = obs_canvas_get_channel(canvas, 0);
+	if (channel == data->transition)
+		data->canvas = obs_canvas_get_ref(canvas);
+	obs_source_release(channel);
+	return !data->canvas;
+}
+
+struct find_scene_data {
+	const char *name;
+	obs_source_t *source;
+};
+
+static bool find_scene_in_canvas(void *param, obs_canvas_t *canvas)
+{
+	struct find_scene_data *data = param;
+	data->source = obs_canvas_get_source_by_name(canvas, data->name);
+	return !data->source;
+}
+
+/* Transitions of the main canvas are the ones listed by the frontend */
+static bool is_frontend_transition(obs_source_t *transition)
+{
+	struct obs_frontend_source_list list = {0};
+	obs_frontend_get_transitions(&list);
+	bool found = false;
+	for (size_t i = 0; i < list.sources.num && !found; i++)
+		found = list.sources.array[i] == transition;
+	obs_frontend_source_list_free(&list);
+	return found;
+}
+
+struct other_canvas_data {
+	obs_canvas_t *main;
+	obs_canvas_t *other;
+	size_t count;
+};
+
+static bool find_other_canvas(void *param, obs_canvas_t *canvas)
+{
+	struct other_canvas_data *data = param;
+	if (canvas == data->main)
+		return true;
+	if (!data->count++)
+		data->other = obs_canvas_get_ref(canvas);
+	return true;
+}
+
+/*
+ * The canvas a transition belongs to, also while it is not shown.
+ * Returns a new reference, or NULL if it cannot be told.
+ */
+static obs_canvas_t *
+scene_as_transition_own_canvas(struct scene_as_transition *st)
+{
+	if (is_frontend_transition(st->source))
+		return obs_get_main_canvas();
+
+	struct find_canvas_data running = {st->source, NULL};
+	obs_enum_canvases(find_canvas_of_transition, &running);
+	if (running.canvas)
+		return running.canvas;
+
+	/* Where it ran the last time */
+	obs_data_t *settings = obs_source_get_settings(st->source);
+	obs_canvas_t *last = obs_get_canvas_by_uuid(
+		obs_data_get_string(settings, "canvas_uuid"));
+	obs_data_release(settings);
+	if (last)
+		return last;
+
+	/* Not a main transition: unambiguous with one additional canvas */
+	struct other_canvas_data data = {obs_get_main_canvas(), NULL, 0};
+	obs_enum_canvases(find_other_canvas, &data);
+	obs_canvas_release(data.main);
+	if (data.count == 1)
+		return data.other;
+	obs_canvas_release(data.other);
+	return NULL;
+}
+
+/* The given canvas first, then the main canvas, then every other one */
+static obs_source_t *find_scene(obs_canvas_t *canvas, const char *name)
+{
+	struct find_scene_data data = {name, NULL};
+	if (canvas)
+		data.source = obs_canvas_get_source_by_name(canvas, name);
+	if (!data.source)
+		data.source = obs_get_source_by_name(name);
+	if (!data.source)
+		obs_enum_canvases(find_scene_in_canvas, &data);
+	return data.source;
+}
+
+/*
+ * The scene found while loading can be missing (the transition is created
+ * before the scenes are loaded), removed, or belong to another canvas than
+ * the one this transition runs on. Only then is it looked up again.
+ */
+static void scene_as_transition_check_scene(struct scene_as_transition *st)
+{
+	if (!st->scene_name)
+		return;
+
+	/* The canvas that currently shows this transition */
+	struct find_canvas_data running = {st->source, NULL};
+	obs_enum_canvases(find_canvas_of_transition, &running);
+
+	if (running.canvas) {
+		obs_data_t *settings = obs_source_get_settings(st->source);
+		obs_data_set_string(settings, "canvas_uuid",
+				    obs_canvas_get_uuid(running.canvas));
+		obs_data_release(settings);
+	}
+
+	const char *reason = NULL;
+	if (!st->transition_scene) {
+		reason = "no scene yet";
+	} else if (obs_source_removed(st->transition_scene)) {
+		reason = "scene was removed";
+	} else if (running.canvas) {
+		obs_canvas_t *canvas =
+			obs_source_get_canvas(st->transition_scene);
+		if (canvas != running.canvas)
+			reason = "scene is from another canvas";
+		obs_canvas_release(canvas);
+	}
+
+	if (!reason) {
+		obs_canvas_release(running.canvas);
+		return;
+	}
+
+	obs_source_t *found = NULL;
+	if (running.canvas)
+		found = obs_canvas_get_source_by_name(running.canvas,
+						      st->scene_name);
+	if (!found)
+		found = obs_get_source_by_name(st->scene_name);
+	if (found && obs_source_removed(found)) {
+		obs_source_release(found);
+		found = NULL;
+	}
+
+	const char *canvas_name =
+		running.canvas ? obs_canvas_get_name(running.canvas)
+			       : "unknown";
+
+	if (!found) {
+		blog(LOG_WARNING,
+		     "[StreamUP Scene as Transition] '%s': scene '%s' not found "
+		     "(canvas '%s')",
+		     obs_source_get_name(st->source), st->scene_name,
+		     canvas_name);
+	}
+
+	if (found == st->transition_scene) {
+		obs_source_release(found);
+		obs_canvas_release(running.canvas);
+		return;
+	}
+
+	if (found) {
+		obs_canvas_t *canvas = obs_source_get_canvas(found);
+		blog(LOG_INFO,
+		     "[StreamUP Scene as Transition] '%s': %s, now using scene "
+		     "'%s' from canvas '%s' (running on canvas '%s')",
+		     obs_source_get_name(st->source), reason, st->scene_name,
+		     canvas ? obs_canvas_get_name(canvas) : "none",
+		     canvas_name);
+		obs_canvas_release(canvas);
+		obs_source_set_volume(found, st->volume);
+	}
+
+	/* Keep the render thread out while the scene is swapped */
+	obs_enter_graphics();
+	scene_as_transition_stop(st);
+	obs_source_t *previous = st->transition_scene;
+	st->transition_scene = found;
+	obs_leave_graphics();
+
+	obs_source_release(previous);
+	obs_canvas_release(running.canvas);
+}
+
+static void scene_as_transition_start(void *data)
+{
+	struct scene_as_transition *st = data;
+	if (st)
+		scene_as_transition_check_scene(st);
+}
+
 static void scene_as_transition_update(void *data, obs_data_t *settings)
 {
 	struct scene_as_transition *st = data;
@@ -73,8 +276,10 @@ static void scene_as_transition_update(void *data, obs_data_t *settings)
 	/* Clean up transitioning state before swapping scene */
 	scene_as_transition_stop(st);
 	obs_source_release(st->transition_scene);
-	st->transition_scene =
-		obs_get_source_by_name(obs_data_get_string(settings, "scene"));
+	const char *scene_name = obs_data_get_string(settings, "scene");
+	st->transition_scene = obs_get_source_by_name(scene_name);
+	bfree(st->scene_name);
+	st->scene_name = *scene_name ? bstrdup(scene_name) : NULL;
 
 	st->duration = (float)obs_data_get_double(settings, "duration");
 	obs_transition_enable_fixed(st->source, true, (uint32_t)st->duration);
@@ -133,9 +338,9 @@ static void scene_as_transition_update(void *data, obs_data_t *settings)
 					  LOG_OFFSET_DB,
 				  -def) +
 		     LOG_OFFSET_DB;
-	const float mul = obs_db_to_mul(db);
+	st->volume = obs_db_to_mul(db);
 	if (st->transition_scene)
-		obs_source_set_volume(st->transition_scene, mul);
+		obs_source_set_volume(st->transition_scene, st->volume);
 
 	if (!obs_data_get_int(settings, "audio_fade_style")) {
 		st->mix_a = mix_a_fade_in_out;
@@ -186,6 +391,7 @@ static void scene_as_transition_destroy(void *data)
 	}
 	if (st->filter_name)
 		bfree(st->filter_name);
+	bfree(st->scene_name);
 	bfree(data);
 }
 
@@ -351,7 +557,21 @@ static bool scene_as_transition_list_add_scene(void *data,
 {
 	obs_property_t *prop = data;
 	const char *name = obs_source_get_name(transition_scene);
+	/* Canvases may use the same scene name; list it once */
+	const size_t count = obs_property_list_item_count(prop);
+	for (size_t i = 0; i < count; i++) {
+		if (strcmp(obs_property_list_item_string(prop, i), name) == 0)
+			return true;
+	}
 	obs_property_list_add_string(prop, name, name);
+	return true;
+}
+
+static bool scene_as_transition_list_add_canvas(void *data,
+						obs_canvas_t *canvas)
+{
+	obs_canvas_enum_scenes(canvas, scene_as_transition_list_add_scene,
+			       data);
 	return true;
 }
 
@@ -364,16 +584,20 @@ static void scene_as_transition_list_add_filter(obs_source_t *parent,
 	obs_property_list_add_string(p, name, name);
 }
 
-static bool scene_modified(obs_properties_t *props, obs_property_t *property,
-			   obs_data_t *settings)
+static bool scene_modified(void *data, obs_properties_t *props,
+			   obs_property_t *property, obs_data_t *settings)
 {
+	struct scene_as_transition *st = data;
 	obs_property_t *filter = obs_properties_get(props, "filter");
 	const char *scene_name = obs_data_get_string(settings, "scene");
 	const char *prev_scene_name =
 		obs_data_get_string(settings, "prev_scene");
 
 	if (strcmp(scene_name, prev_scene_name) != 0) {
-		obs_source_t *scene = obs_get_source_by_name(scene_name);
+		obs_canvas_t *canvas =
+			st ? scene_as_transition_own_canvas(st) : NULL;
+		obs_source_t *scene = find_scene(canvas, scene_name);
+		obs_canvas_release(canvas);
 
 		obs_property_list_clear(filter);
 		obs_property_list_add_string(
@@ -422,8 +646,16 @@ static obs_properties_t *scene_as_transition_properties(void *data)
 		OBS_COMBO_TYPE_EDITABLE, OBS_COMBO_FORMAT_STRING);
 	obs_property_set_long_description(scene,
 					  obs_module_text("Scene.Description"));
-	obs_enum_scenes(scene_as_transition_list_add_scene, scene);
-	obs_property_set_modified_callback(scene, scene_modified);
+	/* Only offer the scenes of the canvas this transition belongs to */
+	obs_canvas_t *canvas = st ? scene_as_transition_own_canvas(st) : NULL;
+	if (canvas)
+		obs_canvas_enum_scenes(canvas,
+				       scene_as_transition_list_add_scene,
+				       scene);
+	else
+		obs_enum_canvases(scene_as_transition_list_add_canvas, scene);
+	obs_canvas_release(canvas);
+	obs_property_set_modified_callback2(scene, scene_modified, st);
 
 	obs_property_t *p = obs_properties_add_float(
 		props, "duration", obs_module_text("Transition.Duration"), 0.0, 30000.0,
@@ -515,6 +747,7 @@ static struct obs_source_info scene_as_transition = {
 	.destroy = scene_as_transition_destroy,
 	.load = scene_as_transition_update,
 	.update = scene_as_transition_update,
+	.transition_start = scene_as_transition_start,
 	.get_defaults = scene_as_transition_defaults,
 	.enum_active_sources = scene_as_transition_enum_active_sources,
 	.enum_all_sources = scene_as_transition_enum_all_sources,
