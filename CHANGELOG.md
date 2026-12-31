@@ -1,5 +1,10 @@
 # Scene As Transition - Changelog
 
+## Unreleased
+- Fixed the transition scene staying empty when the transition is created before the scenes are loaded (Aitum Vertical after an OBS restart)
+- The scene is now taken from the canvas the transition runs on, falling back to the main canvas
+- The scene list in the properties only shows the scenes of the canvas the transition belongs to
+
 ## v1.3.1 (12 Apr '26)
 **Patch Focus:** Filter reliability, old plugin detection & Qt 6.10 compat
 - Fixed Filter to Trigger breaking after OBS updates because the filter reference was cached at load time and never refreshed. Filter is now looked up fresh at each transition start and released on stop
