@@ -683,6 +683,7 @@ static void show_old_plugin_dialog(void *data)
 			"but the file could not be found.\n\n"
 			"Please search these directories for old plugin files:\n\n"
 			"  - C:\\Program Files\\obs-studio\\obs-plugins\\64bit\\\n"
+			"  - %ProgramData%\\obs-studio\\plugins\\...\\\n"
 			"  - %ProgramData%\\obs-studio\\plugins\\...\\bin\\64bit\\\n"
 			"  - %AppData%\\obs-studio\\plugins\\...\\bin\\64bit\\\n\n"
 			"Look for any of these files and remove them:\n\n"
@@ -834,6 +835,14 @@ static void find_old_plugin_files(struct dstr *found_path)
 		struct dstr subdir = {0};
 		for (int i = 0; subdir_names[i] && dstr_is_empty(found_path);
 		     i++) {
+			/* OBS 33+ layout: the DLL sits in the plugin folder */
+			dstr_printf(&subdir, "%s/%s", prog_data_path,
+				    subdir_names[i]);
+			check_directory_for_old_plugins(subdir.array,
+							found_path);
+			if (!dstr_is_empty(found_path))
+				break;
+			/* OBS 32 and older: bin/64bit inside it */
 			dstr_printf(&subdir, "%s/%s/bin/64bit",
 				    prog_data_path, subdir_names[i]);
 			check_directory_for_old_plugins(subdir.array,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 **Patch Focus:** Packaging and branding only
+- The check for the old Scene as Transition plugin also looks in the folders OBS 33 uses
+- Ready for OBS 33 and 34. The installer puts the plugin where OBS 33 looks for it now: C:\ProgramData\obs-studio\plugins for a normal OBS install, or inside the OBS folder for a portable one. It still works on OBS 31 and 32, and it will keep working when OBS 34 stops loading plugins from the old folders.
 - Added Flathub submission manifests so the plugin can ship on Flatpak
 - Fixed the Flatpak metainfo SPDX licence id, content rating and tag pattern
 - Updated to the new StreamUP logo
